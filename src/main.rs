@@ -3,6 +3,7 @@ mod config;
 mod cpu;
 mod remote;
 mod sync;
+mod ui;
 mod workspace;
 
 use std::env;
@@ -286,12 +287,33 @@ fn run_and_copy_bins(
     );
 
     let mut local_bins = Vec::new();
-    for remote_exe in &out.executables {
-        if let Some(rel) = rel_after_target(remote_exe) {
+    let bins_to_download: Vec<_> = out
+        .executables
+        .iter()
+        .filter_map(|remote_exe| rel_after_target(remote_exe).map(|rel| (remote_exe, rel)))
+        .collect();
+
+    if !bins_to_download.is_empty() {
+        let total_bins = bins_to_download.len();
+        let loading = ui::LoadingScreen::start("Shipping binary to client");
+        let mut completed_bytes: u64 = 0;
+        for (idx, (remote_exe, rel)) in bins_to_download.into_iter().enumerate() {
             let local_exe = layout.workspace_root.join("target").join(rel);
-            sync::download_file(cfg, remote_exe, &local_exe)?;
+            let mut last_file_bytes: u64 = 0;
+            sync::download_file_with_progress(cfg, remote_exe, &local_exe, |p| {
+                last_file_bytes = p.transferred_bytes;
+                let overall_pct = ((idx * 100 + p.percent as usize) / total_bins).min(100) as u8;
+                loading.update(
+                    completed_bytes.saturating_add(p.transferred_bytes),
+                    overall_pct,
+                );
+            })?;
+            completed_bytes = completed_bytes.saturating_add(last_file_bytes);
+            let done_pct = (((idx + 1) * 100) / total_bins).min(100) as u8;
+            loading.update(completed_bytes, done_pct);
             local_bins.push(local_exe);
         }
+        loading.finish();
     }
 
     if is_local_run {
@@ -338,7 +360,11 @@ fn run_streaming_cargo(
     });
     let code = remote::run_streaming(cfg, &script)?;
     if code == 0 && copy_mode == CopyMode::Target {
-        sync::download_target_dir(cfg, &paths.ws_dir, &layout.workspace_root)?;
+        let loading = ui::LoadingScreen::start("Shipping target artifacts to client");
+        sync::download_target_dir_with_progress(cfg, &paths.ws_dir, &layout.workspace_root, |p| {
+            loading.update(p.transferred_bytes, p.percent);
+        })?;
+        loading.finish();
     }
     Ok(code)
 }

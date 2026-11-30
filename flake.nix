@@ -25,7 +25,7 @@
       packages = forAllSystems (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "cargo-anywhere";
-          version = "0.1.0";
+          version = "0.1.1";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
 

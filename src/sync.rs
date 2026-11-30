@@ -1,5 +1,6 @@
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
@@ -84,6 +85,12 @@ pub fn upload_sources(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub transferred_bytes: u64,
+    pub percent: u8,
+}
+
 pub fn download_file(cfg: &ResolvedConfig, remote_path: &str, local_path: &Path) -> Result<()> {
     if let Some(parent) = local_path.parent() {
         std::fs::create_dir_all(parent)
@@ -105,10 +112,37 @@ pub fn download_file(cfg: &ResolvedConfig, remote_path: &str, local_path: &Path)
     Ok(())
 }
 
-pub fn download_target_dir(
+pub fn download_file_with_progress(
+    cfg: &ResolvedConfig,
+    remote_path: &str,
+    local_path: &Path,
+    on_progress: impl FnMut(TransferProgress),
+) -> Result<()> {
+    if let Some(parent) = local_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating directory {}", parent.display()))?;
+    }
+    let target = cfg.ssh_target();
+    let src = format!("{target}:{}", rsync_remote_path(remote_path));
+    let mut rsync_cmd = Command::new("rsync");
+    if let Some(rsh) = cfg.rsync_rsh() {
+        rsync_cmd.args(["-e", &rsh]);
+    }
+    rsync_cmd.args([
+        "-azs",
+        "--no-inc-recursive",
+        "--info=progress2",
+        &src,
+        &local_path.to_string_lossy(),
+    ]);
+    run_rsync_with_progress(&mut rsync_cmd, &format!("downloading {src}"), on_progress)
+}
+
+pub fn download_target_dir_with_progress(
     cfg: &ResolvedConfig,
     remote_workspace_dir: &str,
     local_workspace_dir: &Path,
+    on_progress: impl FnMut(TransferProgress),
 ) -> Result<()> {
     let target = cfg.ssh_target();
     let src = format!(
@@ -122,14 +156,90 @@ pub fn download_target_dir(
     if let Some(rsh) = cfg.rsync_rsh() {
         rsync_cmd.args(["-e", &rsh]);
     }
-    let status = rsync_cmd
-        .args(["-azs", "--delete", &src, &dst])
-        .status()
-        .context("running rsync target download")?;
+    rsync_cmd.args([
+        "-azs",
+        "--delete",
+        "--no-inc-recursive",
+        "--info=progress2",
+        &src,
+        &dst,
+    ]);
+    run_rsync_with_progress(
+        &mut rsync_cmd,
+        &format!("downloading target directory from {target}"),
+        on_progress,
+    )
+}
+
+fn run_rsync_with_progress(
+    rsync_cmd: &mut Command,
+    context_msg: &str,
+    on_progress: impl FnMut(TransferProgress),
+) -> Result<()> {
+    let mut child = rsync_cmd
+        .stdout(Stdio::piped())
+        .spawn()
+        .with_context(|| context_msg.to_string())?;
+
+    if let Some(stdout) = child.stdout.take() {
+        stream_rsync_progress(stdout, on_progress);
+    }
+
+    let status = child.wait().with_context(|| context_msg.to_string())?;
     if !status.success() {
-        bail!("rsync target download from {target} failed");
+        bail!("rsync failed {context_msg}");
     }
     Ok(())
+}
+
+fn stream_rsync_progress<R: Read, F: FnMut(TransferProgress)>(mut reader: R, mut on_progress: F) {
+    let mut buf = [0u8; 4096];
+    let mut current = Vec::new();
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        if !current.is_empty() {
+                            if let Ok(line) = std::str::from_utf8(&current) {
+                                if let Some(progress) = parse_rsync_progress2_line(line) {
+                                    on_progress(progress);
+                                }
+                            }
+                            current.clear();
+                        }
+                    } else {
+                        current.push(b);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !current.is_empty() {
+        if let Ok(line) = std::str::from_utf8(&current) {
+            if let Some(progress) = parse_rsync_progress2_line(line) {
+                on_progress(progress);
+            }
+        }
+    }
+}
+
+fn parse_rsync_progress2_line(line: &str) -> Option<TransferProgress> {
+    let mut parts = line.split_whitespace();
+    let bytes_token = parts.next()?;
+    let pct_token = parts.next()?;
+    let pct_str = pct_token.strip_suffix('%')?;
+
+    let transferred_bytes = bytes_token.replace(',', "").parse::<u64>().ok()?;
+    let percent = pct_str.parse::<u8>().ok()?.min(100);
+
+    Some(TransferProgress {
+        transferred_bytes,
+        percent,
+    })
 }
 
 #[cfg(test)]
@@ -147,6 +257,49 @@ mod tests {
         assert_eq!(
             rsync_remote_path("/tmp/my builds/abc"),
             "/tmp/my builds/abc"
+        );
+    }
+
+    #[test]
+    fn parses_rsync_progress2_lines() {
+        assert_eq!(
+            parse_rsync_progress2_line("     1,234,567  52%   12.34MB/s    0:00:01"),
+            Some(TransferProgress {
+                transferred_bytes: 1_234_567,
+                percent: 52,
+            })
+        );
+        assert_eq!(
+            parse_rsync_progress2_line("32768 100% 45.67MB/s 0:00:00 (xfr#1, to-chk=0/1)"),
+            Some(TransferProgress {
+                transferred_bytes: 32_768,
+                percent: 100,
+            })
+        );
+        assert_eq!(parse_rsync_progress2_line(""), None);
+        assert_eq!(
+            parse_rsync_progress2_line("sending incremental file list"),
+            None
+        );
+    }
+
+    #[test]
+    fn streams_cr_separated_rsync_progress() {
+        let data = b"         32,768   10%    1.00MB/s    0:00:02\r      1,048,576  100%   20.00MB/s    0:00:00\n";
+        let mut updates = Vec::new();
+        stream_rsync_progress(&data[..], |p| updates.push(p));
+        assert_eq!(
+            updates,
+            vec![
+                TransferProgress {
+                    transferred_bytes: 32_768,
+                    percent: 10,
+                },
+                TransferProgress {
+                    transferred_bytes: 1_048_576,
+                    percent: 100,
+                },
+            ]
         );
     }
 }
