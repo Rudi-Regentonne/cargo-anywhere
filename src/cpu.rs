@@ -16,7 +16,9 @@ pub fn resolve_target_cpu(setting: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
 
-    detect_via_proc_cpuinfo().or_else(detect_via_gcc)
+    detect_via_rustc()
+        .or_else(detect_via_proc_cpuinfo)
+        .or_else(detect_via_gcc)
 }
 
 pub fn normalize_arch(arch: &str) -> &str {
@@ -62,6 +64,40 @@ pub fn target_rustflags_env_var(triple: &str) -> String {
     format!("CARGO_TARGET_{sanitized}_RUSTFLAGS")
 }
 
+fn is_specific_cpu(cpu: &str) -> bool {
+    !cpu.is_empty() && cpu != "native" && cpu != "x86-64" && cpu != "generic"
+}
+
+fn detect_via_rustc() -> Option<String> {
+    let out = Command::new("rustc")
+        .args(["--print", "target-cpus"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_rustc_target_cpu(&stdout)
+}
+
+fn parse_rustc_target_cpu(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("native") {
+            continue;
+        }
+        if let Some((_, rest)) = trimmed.split_once("(currently ") {
+            if let Some(cpu) = rest.split(')').next() {
+                let cpu = cpu.trim();
+                if is_specific_cpu(cpu) {
+                    return Some(cpu.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn detect_via_gcc() -> Option<String> {
     let out = Command::new("gcc")
         .args(["-march=native", "-Q", "--help=target"])
@@ -79,7 +115,7 @@ fn parse_gcc_march(stdout: &str) -> Option<String> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("-march=") {
             let cpu = rest.trim();
-            if !cpu.is_empty() && cpu != "native" && cpu != "x86-64" && cpu != "generic" {
+            if is_specific_cpu(cpu) {
                 return Some(cpu.to_string());
             }
         }
@@ -189,5 +225,20 @@ mod tests {
         assert_eq!(parse_proc_cpuinfo(zen2).as_deref(), Some("znver2"));
         assert_eq!(parse_proc_cpuinfo(zen1).as_deref(), Some("znver1"));
         assert_eq!(parse_proc_cpuinfo(unknown), None);
+    }
+
+    #[test]
+    fn parses_rustc_target_cpu_output() {
+        let amd = "Available CPUs for this target:\n    native                  - Select the CPU of the current host (currently znver4).\n    znver4\n";
+        let intel = "Available CPUs for this target:\n    native                  - Select the CPU of the current host (currently alderlake).\n";
+        let arm = "Available CPUs for this target:\n    native                  - Select the CPU of the current host (currently apple-m1).\n";
+        let generic = "Available CPUs for this target:\n    native                  - Select the CPU of the current host (currently generic).\n";
+        let legacy = "Available CPUs for this target:\n    native                  - Select the CPU of the current host.\n";
+
+        assert_eq!(parse_rustc_target_cpu(amd).as_deref(), Some("znver4"));
+        assert_eq!(parse_rustc_target_cpu(intel).as_deref(), Some("alderlake"));
+        assert_eq!(parse_rustc_target_cpu(arm).as_deref(), Some("apple-m1"));
+        assert_eq!(parse_rustc_target_cpu(generic), None);
+        assert_eq!(parse_rustc_target_cpu(legacy), None);
     }
 }

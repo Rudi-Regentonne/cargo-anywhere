@@ -112,6 +112,28 @@ pub fn download_file(cfg: &ResolvedConfig, remote_path: &str, local_path: &Path)
     Ok(())
 }
 
+fn new_progress_rsync_command(cfg: &ResolvedConfig) -> Command {
+    let has_stdbuf = Command::new("stdbuf")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let mut rsync_cmd = if has_stdbuf {
+        let mut cmd = Command::new("stdbuf");
+        cmd.args(["-o0", "rsync"]);
+        cmd
+    } else {
+        Command::new("rsync")
+    };
+
+    if let Some(rsh) = cfg.rsync_rsh() {
+        rsync_cmd.args(["-e", &rsh]);
+    }
+    rsync_cmd
+}
+
 pub fn download_file_with_progress(
     cfg: &ResolvedConfig,
     remote_path: &str,
@@ -124,13 +146,9 @@ pub fn download_file_with_progress(
     }
     let target = cfg.ssh_target();
     let src = format!("{target}:{}", rsync_remote_path(remote_path));
-    let mut rsync_cmd = Command::new("rsync");
-    if let Some(rsh) = cfg.rsync_rsh() {
-        rsync_cmd.args(["-e", &rsh]);
-    }
+    let mut rsync_cmd = new_progress_rsync_command(cfg);
     rsync_cmd.args([
         "-azs",
-        "--no-inc-recursive",
         "--info=progress2",
         &src,
         &local_path.to_string_lossy(),
@@ -152,18 +170,8 @@ pub fn download_target_dir_with_progress(
     let dst = format!("{}/target/", local_workspace_dir.display());
     std::fs::create_dir_all(local_workspace_dir.join("target"))?;
 
-    let mut rsync_cmd = Command::new("rsync");
-    if let Some(rsh) = cfg.rsync_rsh() {
-        rsync_cmd.args(["-e", &rsh]);
-    }
-    rsync_cmd.args([
-        "-azs",
-        "--delete",
-        "--no-inc-recursive",
-        "--info=progress2",
-        &src,
-        &dst,
-    ]);
+    let mut rsync_cmd = new_progress_rsync_command(cfg);
+    rsync_cmd.args(["-azs", "--delete", "--info=progress2", &src, &dst]);
     run_rsync_with_progress(
         &mut rsync_cmd,
         &format!("downloading target directory from {target}"),
@@ -233,7 +241,19 @@ fn parse_rsync_progress2_line(line: &str) -> Option<TransferProgress> {
     let pct_token = parts.next()?;
     let pct_str = pct_token.strip_suffix('%')?;
 
-    let transferred_bytes = bytes_token.replace(',', "").parse::<u64>().ok()?;
+    let bytes_raw = bytes_token.strip_suffix('B').unwrap_or(bytes_token);
+    if !bytes_raw
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+    {
+        return None;
+    }
+    let digits: String = bytes_raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+
+    let transferred_bytes = digits.parse::<u64>().ok()?;
     let percent = pct_str.parse::<u8>().ok()?.min(100);
 
     Some(TransferProgress {
@@ -267,6 +287,22 @@ mod tests {
             Some(TransferProgress {
                 transferred_bytes: 1_234_567,
                 percent: 52,
+            })
+        );
+        assert_eq!(
+            parse_rsync_progress2_line("     1.234.567  52%   12.34MB/s    0:00:01"),
+            Some(TransferProgress {
+                transferred_bytes: 1_234_567,
+                percent: 52,
+            })
+        );
+        assert_eq!(
+            parse_rsync_progress2_line(
+                "     20.971.520B 100%   1,31GB/s    0:00:00 (xfr#1, to-chk=0/1)"
+            ),
+            Some(TransferProgress {
+                transferred_bytes: 20_971_520,
+                percent: 100,
             })
         );
         assert_eq!(
